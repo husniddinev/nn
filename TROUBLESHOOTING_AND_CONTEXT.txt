@@ -1,0 +1,64 @@
+================================================================================
+ТЕХНИЧЕСКАЯ ДОКУМЕНТАЦИЯ И БАЗА РЕШЕНИЙ (ДЛЯ ПЕРЕНОСА НА MACOS SONOMA / SEQUOIA)
+Проект: HUSNIMUKHRIDAYN REGENERATIVE PROGRAM
+================================================================================
+
+1. АРХИТЕКТУРА РЕШЕНИЯ
+- Приложение: HUSNIMUKHRIDAYN REGENERATIVE PROGRAM.app (SwiftUI, x86_64, macOS 14+).
+- Конфиг параметров: /Library/Application Support/Apple/SystemProfiler/m1_config.plist
+  Ключи: model ("Pro"|"Air"), ram ("8 ГБ"|"16 ГБ"), storage ("256 ГБ"|"512 ГБ"|"1 ТБ"),
+  serial ("000000000000" и др.), cycles ("1"), health ("100").
+  Статус АКБ в коде всегда жёстко зафиксирован как "Обычное".
+- Библиотека подмены: /usr/local/lib/m1_spoof.dylib и копия в
+  /Library/Application Support/Apple/SystemProfiler/m1_spoof.dylib (ad-hoc codesign).
+- Внедрение в System Information: через DYLD_INSERT_LIBRARIES=/usr/local/lib/m1_spoof.dylib
+  (задаётся через ~/Library/LaunchAgents/com.user.m1env.plist).
+- Внедрение в AboutExtension (Настройки -> Основные -> Описание):
+  ExtensionKit игнорирует DYLD_INSERT_LIBRARIES и защищён песочницей.
+  Решение: отключение SIP (csrutil disable) и SSV (csrutil authenticated-root disable) в Recovery,
+  вырезание x86_64 среза из AboutExtension (lipo -thin x86_64), добавление команды загрузки
+  LC_LOAD_DYLIB через patch_macho.py, переподпись с --preserve-metadata=entitlements
+  и создание загрузочного снапшота (bless --folder ... --bootefi --create-snapshot).
+
+2. КРИТИЧЕСКИЕ ТЕХНИЧЕСКИЕ НЮАНСЫ И УЖЕ РЕШЁННЫЕ ОШИБКИ (НЕ ПОВТОРЯТЬ!)
+А. Правило владения CoreFoundation (The Copy Rule) в AppleSystemInfo:
+   - Функции ASI_CopyRAMDescription, ASI_CopyCurrentRAMDescription и др. вызывают CFRelease()
+     на возвращаемом CFStringRef.
+   - Если вернуть (__bridge CFStringRef)NSString без CFRetain(), дочерний процесс
+     system_profiler (SPHardwareDataType) падает по SIGSEGV, а в "Информации о системе ->
+     Аппаратное обеспечение" появляется ошибка: "В ходе сбора информации произошла ошибка".
+   - Решение: всегда оборачивать возвращаемые строки в (CFStringRef)CFRetain((__bridge CFStringRef)sVal(...))
+     и кэшировать NSDictionary конфига через dispatch_once + @autoreleasepool.
+
+Б. Выравнивание UI и точные цвета в SwiftUI "Описание" (AboutExtension):
+   - Строка "Графика" скрывается, всё ниже y=325 сдвигается вверх на 37px один раз (проверка по tag==554433).
+   - Слово "Чип" добавляется как NSTextField (tag=554433, font=13.6pt, leading=30, top=254).
+   - Значения справа ("16 ГБ" tag=776655 top=291, "000000000000" tag=887766 top=328, "1 ТБ" tag=998877 top=648)
+     рисуются НЕПРОЗРАЧНЫМ цветом [NSColor colorWithRed:0.53 green:0.53 blue:0.55 alpha:1.0] (#87878C),
+     так как прозрачный NSColor с альфой без wantsLayer даёт тёмный субпиксельный рендеринг.
+   - Кнопки "Настройки дисплеев..." и "Настройки хранилища..." перехватываются через NSEvent
+     addLocalMonitorForEventsMatchingMask (install_btn_monitor) по координатам topY (465..510 и 640..695).
+
+В. Отличия macOS Sonoma (14.x) от Sequoia (15.x), на которые нужно обратить внимание при тесте:
+   1) Путь к AboutExtension.appex в Sonoma может отличаться от Sequoia:
+      в скрипте патча используется динамический поиск:
+      find /System/Volumes/Update/mnt1/System/Library -name "AboutExtension.appex" -maxdepth 4
+      Если в Sonoma плагин лежит глубже или в /System/Applications/System Settings.app,
+      нужно расширить поиск по /System/Volumes/Update/mnt1/System.
+   2) Координаты Y элементов в окне "Описание" (patchAbout) в Sonoma могут отличаться на 10-30px
+      от Sequoia (y=254, 291, 328, 648 и границы кнопок topY 465..510 / 640..695).
+      Если в Sonoma текст или кнопки сдвинутся — нужно снять дамп фреймов subviews окна AboutExtension
+      и скорректировать константы Y в patchAbout() и install_btn_monitor().
+   3) Серийный номер в окне "Об этом Mac" (< 420px):
+      в m1_spoof.m сейчас стоит проверка на конкретный серийник исходного Mac ("C02XC277JHC9").
+      На другом Mac (под Sonoma) нужно заменить "C02XC277JHC9" на реальный серийник этого Mac
+      (или проверять длину строки == 12 без пробелов в левом окне < 420px).
+   4) Обязательно сохранять entitlements при переподписи AboutExtension.appex:
+      codesign -f -s - --preserve-metadata=entitlements --deep "$APPEX"
+      Без --preserve-metadata=entitlements ExtensionKit заблокирует запуск плагина (белый экран).
+
+3. БЫСТРЫЙ ОТКАТ СИСТЕМЫ К ОРИГИНАЛУ APPLE
+sudo mkdir -p /System/Volumes/Update/mnt1
+sudo mount -o nobrowse -t apfs $(mount | grep ' on / ' | awk '{print $1}' | sed 's/s[0-9]*$//') /System/Volumes/Update/mnt1
+sudo bless --mount /System/Volumes/Update/mnt1 --bootefi --last-sealed-snapshot
+================================================================================
